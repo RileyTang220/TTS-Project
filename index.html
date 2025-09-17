@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>TTS 播放器</title>
+  <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+  <style>
+    body { font-family: sans-serif; padding: 20px; max-width: 600px; margin: auto; }
+    textarea { width: 100%; height: 120px; margin-bottom: 10px; }
+    button { margin: 5px; padding: 8px 12px; }
+    ul { list-style: none; padding: 0; }
+    li { padding: 6px; cursor: pointer; border-radius: 6px; }
+    li:hover { background: #f0f0f0; }
+    li.active { background: #007bff; color: white; }
+    .controls { margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <h2>文本转语音播放器 🎧</h2>
+  
+  <textarea id="textInput" placeholder="每行一个句子"></textarea><br>
+  <div class="controls">
+    <label for="providerSelect">服务商：</label>
+    <select id="providerSelect">
+      <option value="openai">OpenAI</option>
+      <option value="elevenlabs" selected>ElevenLabs</option>
+    </select>
+    <label for="voiceSelect">语音：</label>
+    <select id="voiceSelect">
+      <option value="alloy">alloy</option>
+      <option value="verse">verse</option>
+      <option value="aria">aria</option>
+      <option value="sunny">sunny</option>
+      <option value="sage">sage</option>
+    </select>
+    <button onclick="generateAudios()">生成语音</button>
+    <button onclick="clearPlaylist()">清空列表</button>
+  </div>
+  <div class="controls">
+    <label>重试次数
+      <input id="retryAttemptsInput" type="number" min="0" max="10" value="7" style="width:60px">
+    </label>
+    <label style="margin-left:8px">基础退避(ms)
+      <input id="baseBackoffInput" type="number" min="0" step="100" value="3000" style="width:80px">
+    </label>
+    <label style="margin-left:8px">条目间隔(ms)
+      <input id="perItemDelayInput" type="number" min="0" step="100" value="1500" style="width:80px">
+    </label>
+    <button id="pauseBtn" onclick="togglePause()">暂停队列</button>
+  </div>
+  
+  <div class="controls">
+    <button onclick="playPrev()">上一句</button>
+    <button onclick="playNext()">下一句</button>
+    <button onclick="toggleLoop()">切换循环</button>
+    <button onclick="setSpeed(1)">正常速度</button>
+    <button onclick="setSpeed(1.5)">1.5x</button>
+    <button onclick="setSpeed(2)">2x</button>
+    <label style="margin-left:10px">音量
+      <input id="volumeInput" type="range" min="0" max="1" step="0.01" value="1">
+    </label>
+  </div>
+
+  <p>播放状态: <span id="status">未播放</span></p>
+  <div class="controls">
+    <progress id="genProgress" value="0" max="100" style="width:100%; display:none;"></progress>
+    <small id="genTip"></small>
+  </div>
+  <audio id="player" controls></audio>
+  <div class="controls">
+    <small><span id="timeNow">00:00</span> / <span id="timeTotal">00:00</span></small>
+  </div>
+
+  <h3>播放列表</h3>
+  <ul id="playlist"></ul>
+
+  <script>
+    let API_KEY = ""; // 从环境变量或配置中获取
+    // 可选：ElevenLabs 替代（如使用请填入你的 Key 与 Voice ID）
+    let ELEVEN_API_KEY = ""; // e.g. "eleven_xxx"（如不使用可留空）
+    let ELEVEN_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"; // 例：Rachel
+    // 代理服务地址（默认指向本地 8787）
+    const PROXY_ORIGIN = (window.PROXY_ORIGIN) ? window.PROXY_ORIGIN : `http://localhost:8787`;
+    const player = document.getElementById("player");
+    const statusEl = document.getElementById("status");
+    const playlistEl = document.getElementById("playlist");
+    const providerSelect = document.getElementById("providerSelect");
+    const voiceSelect = document.getElementById("voiceSelect");
+    const volumeInput = document.getElementById("volumeInput");
+    const genProgress = document.getElementById("genProgress");
+    const genTip = document.getElementById("genTip");
+    const timeNowEl = document.getElementById("timeNow");
+    const timeTotalEl = document.getElementById("timeTotal");
+    const retryAttemptsInput = document.getElementById("retryAttemptsInput");
+    const baseBackoffInput = document.getElementById("baseBackoffInput");
+    const perItemDelayInput = document.getElementById("perItemDelayInput");
+
+    let texts = [];
+    let audios = [];
+    let metas = [];// 与 texts 对齐，保存 {provider, voice}
+    let currentIndex = 0;
+    let isLoop = false;
+    let generating = false;
+    let isPaused = false;
+    let consecutive429 = 0;
+
+    // 直接使用硬编码 API_KEY
+
+    // 初始化音量绑定
+    player.volume = parseFloat(volumeInput.value);
+    volumeInput.addEventListener("input", () => {
+      player.volume = parseFloat(volumeInput.value);
+    });
+
+    // ===== IndexedDB 离线缓存（audio blobs）=====
+    const IDB_NAME = 'tts_cache_db_v1';
+    const IDB_STORE = 'audios';
+    let idb;
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        if (idb) return resolve(idb);
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        };
+        req.onsuccess = () => { idb = req.result; resolve(idb); };
+        req.onerror = () => reject(req.error);
+      });
+    }
+    function idbGet(key) {
+      return openDB().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const r = store.get(key);
+        r.onsuccess = () => resolve(r.result || null);
+        r.onerror = () => reject(r.error);
+      }));
+    }
+    function idbSet(key, value) {
+      return openDB().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        const r = store.put(value, key);
+        r.onsuccess = () => resolve(true);
+        r.onerror = () => reject(r.error);
+      }));
+    }
+    async function sha1Hex(text) {
+      const buf = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest('SHA-1', buf);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+    async function makeCacheKey(provider, voice, text) {
+      const h = await sha1Hex(text);
+      return `${provider}|${voice}|${h}`;
+    }
+
+    async function generateAudios() {
+      const newTexts = document.getElementById("textInput").value.split("\n").filter(t => t.trim());
+      if (newTexts.length === 0) { statusEl.textContent = "请输入文本"; return; }
+      const baseIndex = audios.length; // 追加到末尾
+      statusEl.textContent = "正在生成语音...";
+      genProgress.style.display = "block";
+      genProgress.value = 0;
+      genTip.textContent = "0/" + newTexts.length;
+      generating = true;
+
+      const provider = providerSelect.value;
+      const voice = voiceSelect.value;
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      const maxAttemptsConf = Math.max(0, parseInt(retryAttemptsInput.value || '7', 10));
+      const baseBackoffMsConf = Math.max(0, parseInt(baseBackoffInput.value || '3000', 10));
+      let perItemDelayMs = Math.max(0, parseInt(perItemDelayInput.value || '1500', 10));
+
+      async function waitIfPaused() {
+        while (isPaused) { statusEl.textContent = "已暂停队列"; await sleep(200); }
+      }
+
+      // OpenAI TTS（走本地代理 /tts）
+      async function fetchOpenAIWithRetry(text, voice, attempt = 1) {
+        try {
+          const response = await axios.post(
+            `${PROXY_ORIGIN}/tts`,
+            { provider: 'openai', text, voice },
+            { responseType: "arraybuffer", timeout: 60000 }
+          );
+          consecutive429 = 0; // 成功后清零
+          return response;
+        } catch (err) {
+          const status = err && err.response ? err.response.status : 0;
+          if ((status === 429 || (status >= 500 && status < 600)) && attempt <= maxAttemptsConf) {
+            if (status === 429) consecutive429++;
+            const headers = err.response && err.response.headers ? err.response.headers : {};
+            const retryAfterHeader = headers['retry-after'] || headers['Retry-After'] || null;
+            const retryAfterMs = retryAfterHeader ? parseFloat(retryAfterHeader) * 1000 : 0;
+            const expo = Math.min(baseBackoffMsConf * Math.pow(2, attempt - 1), 30000);
+            const jitter = Math.floor(Math.random() * 700);
+            const backoffMs = retryAfterMs || (expo + jitter);
+            statusEl.textContent = `限流/服务器繁忙，第 ${attempt} 次重试前等待 ${Math.round(backoffMs/1000)}s...`;
+            await sleep(backoffMs);
+            if (consecutive429 % 2 === 0 && consecutive429 > 0) {
+              perItemDelayMs = Math.min(perItemDelayMs * 2, 5000);
+            }
+            return fetchOpenAIWithRetry(text, voice, attempt + 1);
+          }
+          throw err;
+        }
+      }
+      // ElevenLabs TTS（走本地代理 /tts）
+      async function fetchElevenWithRetry(text, attempt = 1) {
+        try {
+          const response = await axios.post(
+            `${PROXY_ORIGIN}/tts`,
+            { provider: 'elevenlabs', text, elevenVoiceId: ELEVEN_VOICE_ID },
+            { responseType: "arraybuffer", timeout: 60000 }
+          );
+          consecutive429 = 0;
+          return response;
+        } catch (err) {
+          const status = err && err.response ? err.response.status : 0;
+          if ((status === 429 || (status >= 500 && status < 600)) && attempt <= maxAttemptsConf) {
+            if (status === 429) consecutive429++;
+            const headers = err.response && err.response.headers ? err.response.headers : {};
+            const retryAfterHeader = headers['retry-after'] || headers['Retry-After'] || null;
+            const retryAfterMs = retryAfterHeader ? parseFloat(retryAfterHeader) * 1000 : 0;
+            const expo = Math.min(baseBackoffMsConf * Math.pow(2, attempt - 1), 30000);
+            const jitter = Math.floor(Math.random() * 700);
+            const backoffMs = retryAfterMs || (expo + jitter);
+            statusEl.textContent = `ElevenLabs 限流/繁忙，第 ${attempt} 次重试前等待 ${Math.round(backoffMs/1000)}s...`;
+            await sleep(backoffMs);
+            if (consecutive429 % 2 === 0 && consecutive429 > 0) {
+              perItemDelayMs = Math.min(perItemDelayMs * 2, 5000);
+            }
+            return fetchElevenWithRetry(text, attempt + 1);
+          }
+          throw err;
+        }
+      }
+      for (let i = 0; i < newTexts.length; i++) {
+        const text = newTexts[i];
+        try {
+          await waitIfPaused();
+          const response = provider === 'elevenlabs'
+            ? await fetchElevenWithRetry(text)
+            : await fetchOpenAIWithRetry(text, voice);
+          const blob = new Blob([response.data], { type: "audio/mpeg" });
+          const url = URL.createObjectURL(blob);
+          audios.push(url);
+          texts.push(text);
+          metas.push({ provider, voice });
+
+          // 写入 IndexedDB 缓存
+          try {
+            const cacheKey = await makeCacheKey(provider, voice, text);
+            await idbSet(cacheKey, blob);
+          } catch (_) {}
+
+          const li = document.createElement("li");
+          li.textContent = text;
+          const globalIndex = baseIndex + i;
+          li.dataset.index = globalIndex;
+          li.onclick = () => {
+            currentIndex = globalIndex;
+            playCurrent();
+          };
+          // 删除按钮
+          const delBtn = document.createElement("button");
+          delBtn.textContent = "删除";
+          delBtn.style.marginLeft = "8px";
+          delBtn.onclick = (e) => {
+            e.stopPropagation();
+            deleteItem(globalIndex);
+          };
+          li.appendChild(delBtn);
+
+          playlistEl.appendChild(li);
+        } catch (err) {
+          const li = document.createElement("li");
+          li.textContent = `第 ${i + 1} 条生成失败：${(err && err.response && err.response.data) ? "网络/配额错误" : "请求失败"}`;
+          li.style.color = "#b00020";
+          playlistEl.appendChild(li);
+          audios.push(null);
+          texts.push(text);
+          metas.push({ provider, voice });
+        }
+        genProgress.value = Math.round(((i + 1) / newTexts.length) * 100);
+        genTip.textContent = `${i + 1}/${newTexts.length}`;
+        // 可配置条目间隔
+        await sleep(perItemDelayMs);
+      }
+
+      generating = false;
+      genProgress.style.display = "none";
+      statusEl.textContent = "语音生成完成，点击播放";
+      // 若之前为空，自动播放第一条可播；否则保持当前播放
+      if (baseIndex === 0) {
+        currentIndex = audios.findIndex(u => !!u);
+        if (currentIndex !== -1) playCurrent();
+        else statusEl.textContent = "没有可播放的音频";
+      } else {
+        updatePlaylistHighlight();
+      }
+      savePlaylist();
+    }
+
+    function updatePlaylistHighlight() {
+      [...playlistEl.children].forEach((li, idx) => {
+        li.classList.toggle("active", idx === currentIndex);
+      });
+    }
+
+    function playCurrent() {
+      if (audios.length === 0) return;
+      if (!audios[currentIndex]) { playNext(); return; }
+      player.src = audios[currentIndex];
+      player.play();
+      statusEl.textContent = `正在播放: 第 ${currentIndex + 1} 句`;
+      updatePlaylistHighlight();
+    }
+
+    function playNext() {
+      if (currentIndex < audios.length - 1) {
+        currentIndex++;
+      } else if (isLoop) {
+        currentIndex = 0;
+      } else {
+        statusEl.textContent = "播放结束";
+        return;
+      }
+      playCurrent();
+    }
+
+    function playPrev() {
+      if (currentIndex > 0) {
+        currentIndex--;
+        playCurrent();
+      }
+    }
+
+    function toggleLoop() {
+      isLoop = !isLoop;
+      statusEl.textContent = `循环播放: ${isLoop ? "开" : "关"}`;
+    }
+
+    function setSpeed(speed) {
+      player.playbackRate = speed;
+      statusEl.textContent = `播放速度: ${speed}x`;
+    }
+
+    // 自动播放下一条
+    player.addEventListener("ended", playNext);
+
+    // 时间更新
+    function formatTime(s) {
+      if (!isFinite(s)) return "00:00";
+      const m = Math.floor(s / 60);
+      const sec = Math.floor(s % 60);
+      return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+    }
+    player.addEventListener("timeupdate", () => {
+      timeNowEl.textContent = formatTime(player.currentTime);
+      timeTotalEl.textContent = formatTime(player.duration);
+    });
+
+    // 删除单条
+    function deleteItem(index) {
+      if (index < 0 || index >= audios.length) return;
+      audios.splice(index, 1);
+      texts.splice(index, 1);
+      metas.splice(index, 1);
+      // 重新渲染列表
+      renderPlaylist();
+      if (currentIndex >= audios.length) currentIndex = audios.length - 1;
+      if (currentIndex < 0) {
+        statusEl.textContent = "列表已空";
+        player.removeAttribute('src');
+        player.load();
+        return;
+      }
+      playCurrent();
+    }
+
+    function renderPlaylist() {
+      playlistEl.innerHTML = "";
+      for (let i = 0; i < texts.length; i++) {
+        const li = document.createElement("li");
+        li.textContent = texts[i];
+        li.dataset.index = i;
+        li.onclick = () => { currentIndex = i; playCurrent(); };
+        const delBtn = document.createElement("button");
+        delBtn.textContent = "删除";
+        delBtn.style.marginLeft = "8px";
+        delBtn.onclick = (e) => { e.stopPropagation(); deleteItem(i); };
+        li.appendChild(delBtn);
+        playlistEl.appendChild(li);
+      }
+      updatePlaylistHighlight();
+    }
+
+    function clearPlaylist() {
+      if (generating) { alert("正在生成中，稍后再试"); return; }
+      audios = [];
+      texts = [];
+      metas = [];
+      playlistEl.innerHTML = "";
+      currentIndex = 0;
+      statusEl.textContent = "列表已清空";
+      player.removeAttribute('src');
+      player.load();
+      savePlaylist();
+    }
+
+    // 键盘快捷键
+    window.addEventListener("keydown", (e) => {
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (player.paused) player.play(); else player.pause();
+      } else if (e.code === 'ArrowRight') {
+        playNext();
+      } else if (e.code === 'ArrowLeft') {
+        playPrev();
+      }
+    });
+
+    // 本地持久化
+    const STORAGE_KEY = 'tts_playlist_v1';
+    function savePlaylist() {
+      try {
+        const data = texts.map((text, i) => ({ text, meta: metas[i] || { provider: 'openai', voice: 'alloy' } }));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      } catch (_) {}
+    }
+
+    async function loadPlaylist() {
+      try {
+        const json = localStorage.getItem(STORAGE_KEY);
+        if (!json) return;
+        const data = JSON.parse(json);
+        if (!Array.isArray(data) || data.length === 0) return;
+        statusEl.textContent = '正在恢复播放列表...';
+        const providerNow = providerSelect.value;
+        let restored = 0;
+        for (let i = 0; i < data.length; i++) {
+          const { text, meta } = data[i] || {};
+          if (!text) continue;
+          texts.push(text);
+          metas.push(meta || { provider: providerNow, voice: voiceSelect.value });
+          // 优先从 IndexedDB 读取；否则走代理（命中服务端缓存则不消耗额度）
+          try {
+            const useProvider = (meta && meta.provider) || providerNow;
+            const useVoice = (meta && meta.voice) || voiceSelect.value;
+            const cacheKey = await makeCacheKey(useProvider, useVoice, text);
+            const cachedBlob = await idbGet(cacheKey);
+            if (cachedBlob) {
+              const url = URL.createObjectURL(cachedBlob);
+              audios.push(url);
+            } else {
+              const resp = useProvider === 'elevenlabs'
+                ? await axios.post(`${PROXY_ORIGIN}/tts`, { provider: 'elevenlabs', text }, { responseType: 'arraybuffer', timeout: 60000 })
+                : await axios.post(`${PROXY_ORIGIN}/tts`, { provider: 'openai', text, voice: useVoice }, { responseType: 'arraybuffer', timeout: 60000 });
+              const blob = new Blob([resp.data], { type: 'audio/mpeg' });
+              const url = URL.createObjectURL(blob);
+              audios.push(url);
+              try { await idbSet(cacheKey, blob); } catch (_) {}
+            }
+          } catch (_) {
+            audios.push(null);
+          }
+          // 渲染项
+          const li = document.createElement('li');
+          li.textContent = text;
+          li.dataset.index = i;
+          li.onclick = () => { currentIndex = i; playCurrent(); };
+          const delBtn = document.createElement('button');
+          delBtn.textContent = '删除';
+          delBtn.style.marginLeft = '8px';
+          delBtn.onclick = (e) => { e.stopPropagation(); deleteItem(i); };
+          li.appendChild(delBtn);
+          playlistEl.appendChild(li);
+          restored++;
+        }
+        if (restored > 0) {
+          statusEl.textContent = `已恢复 ${restored} 条`;
+          currentIndex = Math.max(0, Math.min(currentIndex, audios.length - 1));
+          updatePlaylistHighlight();
+        }
+      } catch (_) {}
+    }
+
+    // 页面加载自动恢复
+    document.addEventListener('DOMContentLoaded', loadPlaylist);
+  </script>
+  <script>
+    function togglePause() {
+      isPaused = !isPaused;
+      const btn = document.getElementById('pauseBtn');
+      if (btn) btn.textContent = isPaused ? '继续队列' : '暂停队列';
+      if (!isPaused) statusEl.textContent = '继续生成...';
+    }
+  </script>
+</body>
+</html>
